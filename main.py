@@ -1,0 +1,238 @@
+# /// script
+# requires-python = ">=3.13"
+# dependencies = [
+#     "matplotlib>=3.10.8",
+#     "numpy>=2.4.0",
+#     "ortools>=9.14.6206",
+#     "pandas>=2.3.3",
+#     "requests>=2.32.5",
+#     "rich>=14.2.0",
+#     "scipy>=1.16.3",
+#     "seaborn>=0.13.2",
+# ]
+# ///
+import json
+import re
+from pathlib import Path
+
+import matplotlib.patheffects as mpe
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import requests
+import seaborn as sns
+from ortools.constraint_solver import pywrapcp, routing_enums_pb2
+from rich.console import Console
+from scipy.spatial.distance import pdist, squareform
+
+
+def load_data(data_path: Path) -> pd.DataFrame:
+    points = []
+    raw_data = data_path.read_text("utf-8")
+
+    var_positions = [m.start() for m in re.finditer(r"var \w+ =", raw_data)]
+    for i in range(len(var_positions)):
+        start = var_positions[i]
+        end = var_positions[i + 1] if i + 1 < len(var_positions) else len(raw_data)
+        chunk = raw_data[start:end]
+        match = re.search(r"var \w+ = ({.*})(?:;|$)", chunk, re.DOTALL | re.MULTILINE)
+        assert match is not None, "Data format error"
+        data = json.loads(match.group(1))
+        for feature in data["features"]:
+            if feature["geometry"]["type"] != "Point":
+                raise TypeError("Expected Point geometry type")
+            c = feature["geometry"]["coordinates"]
+            id_str = feature["properties"]["id"]
+            try:
+                id_ = int(id_str)
+            except ValueError:
+                id_ = id_str
+
+            points.append(
+                {
+                    "id": id_,
+                    "x": c[0],
+                    "y": c[1],
+                    "z": c[2] if len(c) >= 3 else 0.0,
+                }
+            )
+
+    return pd.DataFrame(points)
+
+
+def optimize_open_path(df: pd.DataFrame) -> pd.DataFrame:
+    coords = df[["x", "y", "z"]].values
+    n_real = len(coords)
+
+    # 1. Distance Matrix + Dummy Node (Index 'n_real')
+    # All distances to/from the dummy node are 0.
+    dist_matrix = squareform(pdist(coords, metric="euclidean"))
+    augmented_matrix = np.pad(dist_matrix, ((0, 1), (0, 1)), mode="constant", constant_values=0)
+
+    # 2. OR-Tools Setup
+    # manager(num_nodes, num_vehicles, depot_index)
+    manager = pywrapcp.RoutingIndexManager(n_real + 1, 1, n_real)
+    routing = pywrapcp.RoutingModel(manager)
+
+    def distance_callback(from_index, to_index):
+        from_node = manager.IndexToNode(from_index)
+        to_node = manager.IndexToNode(to_index)
+        # Convert to int (OR-Tools works best with integers)
+        return int(augmented_matrix[from_node][to_node] * 1000)
+
+    transit_callback_index = routing.RegisterTransitCallback(distance_callback)
+    routing.SetArcCostEvaluatorOfAllVehicles(transit_callback_index)
+
+    # 3. Search Parameters
+    search_parameters = pywrapcp.DefaultRoutingSearchParameters()
+    search_parameters.first_solution_strategy = (
+        routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
+    )
+    # Give it a small time limit for local search refinement
+    search_parameters.time_limit.seconds = 5
+
+    # 4. Solve
+    solution = routing.SolveWithParameters(search_parameters)
+
+    if not solution:
+        raise RuntimeError("No solution found!")
+
+    # 5. Extract Route
+    index = routing.Start(0)
+    route = []
+    while not routing.IsEnd(index):
+        node = manager.IndexToNode(index)
+        if node < n_real:  # Exclude dummy node
+            route.append(node)
+        index = solution.Value(routing.NextVar(index))
+
+    # Reorder DataFrame
+    df_opt = df.iloc[route].reset_index(drop=True)
+
+    return df_opt
+
+
+def calculate_linear_distance(df):
+    """Calculates sum of distances between sequential points (not a loop)."""
+    coords = df[["x", "y", "z"]].values
+    diffs = coords[1:] - coords[:-1]
+    return np.sum(np.linalg.norm(diffs, axis=1))
+
+
+def main() -> None:
+    console = Console()
+
+    Path("paths").mkdir(exist_ok=True)
+    if not Path("map.png").exists():
+        console.print("[red]Error: map.png not found![/red]")
+        return
+    if not Path("marker").exists():
+        console.print("[red]Error: marker directory not found![/red]")
+        return
+
+    for data_path in Path("marker").glob("*.js"):
+        console.print(f"\n[bold underline]Processing:[/bold underline] {data_path.name}")
+
+        # Load
+        with console.status("Loading data..."):
+            try:
+                df_raw = load_data(data_path)
+            except Exception as e:
+                console.print(f"[red]Error loading data: {e}[/red]")
+                continue
+            df_original = df_raw.sort_values("id").reset_index(drop=True)
+            dist_original = calculate_linear_distance(df_original)
+
+        # Optimize (Open TSP)
+        with console.status("Optimizing path..."):
+            df_optimized = optimize_open_path(df_original)
+            dist_optimized = calculate_linear_distance(df_optimized)
+
+        # Metrics
+        improvement = (1 - dist_optimized / dist_original) * 100
+        console.print("[bold underline]Results[/bold underline]")
+        console.print(f"• Original Distance:  [cyan]{dist_original:.2f}[/cyan]")
+        console.print(f"• Open TSP Distance:  [cyan]{dist_optimized:.2f}[/cyan]")
+        console.print(f"• Improvement:        [cyan]{improvement:.2f}%[/cyan]")
+
+        # Visualization
+        sns.set_theme(style="darkgrid")
+
+        plt.clf()
+        ax = plt.axes()
+
+        img = plt.imread("map.png")
+        extent = (-3000, 3000, -3000, 3000)
+        ax.imshow(img, extent=extent, aspect="equal")
+
+        # Plot Path
+        ax.plot(
+            df_optimized["x"],
+            df_optimized["y"],
+            c="black",
+            lw=1,
+            alpha=0.7,
+            label="Path",
+            path_effects=[mpe.withStroke(linewidth=1.5, foreground="white")],
+        )
+
+        # Plot Nodes
+        for i, row in df_optimized.iterrows():
+            # Offset the text slightly so it's not directly on top of the dot
+            # Or keep it centered if the dots are large enough
+            ax.text(
+                row["x"],
+                row["y"],
+                str(i + 1),  # type: ignore
+                fontsize=4,
+                fontweight="bold",
+                color="black",
+                ha="center",
+                va="center",
+                zorder=15,
+                path_effects=[mpe.withStroke(linewidth=1, foreground="white")],
+            )
+
+        # Start (Green Star) & End (Red X)
+        ax.scatter(
+            df_optimized.iloc[0]["x"],
+            df_optimized.iloc[0]["y"],
+            c="lime",
+            s=200,
+            marker="*",
+            edgecolors="black",
+            label="Start",
+            zorder=10,
+        )
+        ax.scatter(
+            df_optimized.iloc[-1]["x"],
+            df_optimized.iloc[-1]["y"],
+            c="red",
+            s=150,
+            marker="X",
+            edgecolors="black",
+            label="End",
+            zorder=10,
+        )
+
+        padding = 0.1
+
+        # Get bounds
+        x_min, x_max = df_optimized["x"].min(), df_optimized["x"].max()
+        y_min, y_max = df_optimized["y"].min(), df_optimized["y"].max()
+
+        # Calculate ranges
+        x_range = x_max - x_min
+        y_range = y_max - y_min
+
+        # Apply padding
+        ax.set_xlim(max(-3000, x_min - x_range * padding), min(3000, x_max + x_range * padding))
+        ax.set_ylim(max(-3000, y_min - y_range * padding), min(3000, y_max + y_range * padding))
+
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(f"paths/{data_path.stem}_optimized_path.svg")
+
+
+if __name__ == "__main__":
+    main()

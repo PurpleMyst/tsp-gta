@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>GTA SA: Tag Collection Optimizer</title>
+    <script src="https://cdn.plot.ly/plotly-3.3.0.min.js"></script>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #1e1e1e; color: #eee; margin: 0; padding: 20px; }
+        h2 { border-bottom: 2px solid #007acc; padding-bottom: 10px; }
+        
+        #controls { background: #252526; padding: 15px; border-radius: 8px; margin-bottom: 20px; display: flex; align-items: center; gap: 15px; }
+        button { background: #007acc; color: white; border: none; padding: 10px 20px; border-radius: 4px; cursor: pointer; font-weight: bold; transition: background 0.2s; }
+        button:hover { background: #005f9e; }
+        input { background: #3c3c3c; border: 1px solid #555; color: white; padding: 8px; border-radius: 4px; width: 350px; }
+        #status { color: #aaa; font-style: italic; margin-left: auto; }
+
+        .grid-container { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; height: 80vh; }
+        .plot-box { background: #252526; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+    </style>
+</head>
+<body>
+
+<div id="controls">
+    <label>Data URL: </label>
+    <input type="text" id="urlInput" value="https://raw.githubusercontent.com/interactive-game-maps/grand_theft_auto_san_andreas/refs/heads/master/marker/tags.js">
+    <button onclick="runOptimization()">Load & Optimize</button>
+    <div id="status">Ready to compute.</div>
+</div>
+
+<div class="grid-container">
+    <div id="plotOriginal" class="plot-box"></div>
+    <div id="plotOptimized" class="plot-box"></div>
+</div>
+
+<script>
+// --- Configuration ---
+// GTA SA Map Coordinate Bounds (Approximate game units)
+const MAP_BOUNDS = { x_min: -3000, x_max: 3000, y_min: -3000, y_max: 3000 };
+// High-res map image URL
+// Note: The tile above is just a placeholder or low-res usually. 
+// Better option for single image: 
+// Ideally, use a top-down radar map found online that fits the square aspect ratio.
+// For this script, I will use a reliable external link to a map that matches coordinates roughly.
+const RADAR_MAP_URL = "https://static.wikia.nocookie.net/gtawiki/images/5/56/StateofSanAndreas-GTASA-StreetMap.png/revision/latest?cb=20190914081753"; 
+
+// --- 1. Data Loading ---
+async function fetchAndParseData(url) {
+    try {
+        const response = await fetch(url);
+        const text = await response.text();
+        const match = text.match(/var tags = ({.*});/s);
+        if (!match) throw new Error("Could not parse 'var tags' from source.");
+        const jsonRaw = JSON.parse(match[1]);
+        
+        return jsonRaw.features.map(f => ({
+            id: parseInt(f.properties.id),
+            x: f.geometry.coordinates[0],
+            y: f.geometry.coordinates[1],
+            z: f.geometry.coordinates[2]
+        })).sort((a, b) => a.id - b.id);
+    } catch (e) {
+        alert("Error loading data: " + e.message);
+        return null;
+    }
+}
+
+// --- 2. Math Helpers ---
+function dist(p1, p2) {
+    return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2) + Math.pow(p1.z - p2.z, 2));
+}
+
+function calculatePathDistance(points) {
+    let total = 0;
+    for (let i = 0; i < points.length - 1; i++) total += dist(points[i], points[i+1]);
+    return total;
+}
+
+// --- 3. Robust Solver (Greedy + SA) ---
+async function solveTSP(points) {
+    const N = points.length;
+    
+    // Precompute Distance Matrix
+    const matrix = new Float32Array(N * N);
+    const getDist = (i, j) => matrix[i * N + j];
+    for(let i=0; i<N; i++){
+        for(let j=0; j<N; j++){
+            matrix[i * N + j] = dist(points[i], points[j]);
+        }
+    }
+
+    const size = N + 1; // N real nodes + 1 Dummy
+    const visited = new Uint8Array(size);
+    let currentPath = new Int32Array(size);
+    
+    // Step A: Greedy Nearest Neighbor
+    visited[0] = 1; currentPath[0] = 0;
+    for (let i = 1; i < N; i++) {
+        let bestDist = Infinity, bestNode = -1;
+        for (let j = 0; j < N; j++) {
+            if (visited[j]) continue;
+            const d = getDist(currentPath[i-1], j);
+            if (d < bestDist) { bestDist = d; bestNode = j; }
+        }
+        currentPath[i] = bestNode; visited[bestNode] = 1;
+    }
+    currentPath[N] = N; // Dummy at end
+
+    // Step B: Simulated Annealing (Delta Optimization)
+    let temp = 2000;
+    const coolingRate = 0.9995;
+    let iterations = 0;
+    const maxIterations = 400000; // High iteration count for quality
+
+    // Initial Cost
+    let currentCost = 0;
+    for (let i = 0; i < size; i++) {
+        const u = currentPath[i], v = currentPath[(i + 1) % size];
+        if (u !== N && v !== N) currentCost += getDist(u, v);
+    }
+    
+    let bestPath = Int32Array.from(currentPath);
+    let bestCost = currentCost;
+
+    while (temp > 0.001 && iterations < maxIterations) {
+        iterations++;
+        let i = Math.floor(Math.random() * size);
+        let j = Math.floor(Math.random() * size);
+        if (i === j) continue;
+        if (i > j) [i, j] = [j, i];
+
+        const idxMinus = (i - 1 + size) % size;
+        const idxPlus = (j + 1) % size;
+        const u_prev = currentPath[idxMinus], u_curr = currentPath[i];
+        const v_curr = currentPath[j], v_next = currentPath[idxPlus];
+
+        let costRemoved = 0, costAdded = 0;
+        if (u_prev !== N && u_curr !== N) costRemoved += getDist(u_prev, u_curr);
+        if (v_curr !== N && v_next !== N) costRemoved += getDist(v_curr, v_next);
+        if (u_prev !== N && v_curr !== N) costAdded += getDist(u_prev, v_curr);
+        if (u_curr !== N && v_next !== N) costAdded += getDist(u_curr, v_next);
+
+        const delta = costAdded - costRemoved;
+
+        if (delta < 0 || Math.random() < Math.exp(-delta / temp)) {
+            // Reverse segment
+            let left = i, right = j;
+            while (left < right) {
+                const swap = currentPath[left];
+                currentPath[left] = currentPath[right];
+                currentPath[right] = swap;
+                left++; right--;
+            }
+            currentCost += delta;
+            if (currentCost < bestCost) {
+                bestCost = currentCost;
+                bestPath = Int32Array.from(currentPath);
+            }
+        }
+        temp *= coolingRate;
+    }
+
+    // Step C: Rotate & Decode
+    const finalArr = Array.from(bestPath);
+    const dummyIdx = finalArr.indexOf(N);
+    const rotated = finalArr.slice(dummyIdx + 1).concat(finalArr.slice(0, dummyIdx));
+    return rotated.map(idx => points[idx]);
+}
+
+// --- 4. Plotting (With Background Image) ---
+function plotData(divId, data, title, pathDistance, color) {
+    const tracePath = {
+        x: data.map(p => p.x),
+        y: data.map(p => p.y),
+        mode: 'lines+markers',
+        type: 'scatter',
+        marker: { 
+        size: 10, color: data.map(p => p.z), colorscale: 'Jet', showscale: true },
+        line: { color: color, width: 2 },
+        text: data.map(p => `ID: ${p.id}<br>Z: ${p.z}`),
+        hoverinfo: 'text',
+        name: 'Path'
+    };
+
+    const traceStart = {
+        x: [data[0].x], y: [data[0].y],
+        mode: 'markers', type: 'scatter',
+        marker: { symbol: 'star', size: 18, color: 'lime', line: {color:'black', width:1} },
+        name: 'Start', hoverinfo: 'name'
+    };
+    
+    const traceEnd = {
+        x: [data[data.length-1].x], y: [data[data.length-1].y],
+        mode: 'markers', type: 'scatter',
+        marker: { symbol: 'x', size: 14, color: 'red', line: {color:'black', width:1} },
+        name: 'End', hoverinfo: 'name'
+    };
+
+    const layout = {
+        title: { text: `${title} (Dist: ${pathDistance.toFixed(0)})`, font: {color: '#eee'} },
+        paper_bgcolor: '#252526',
+        plot_bgcolor: '#1e1e1e',
+        // MAP BACKGROUND CONFIGURATION
+        images: [
+            {
+                source: RADAR_MAP_URL,
+                xref: "x", yref: "y",
+                x: MAP_BOUNDS.x_min, y: MAP_BOUNDS.y_max, // Top-Left corner
+                sizex: MAP_BOUNDS.x_max - MAP_BOUNDS.x_min,
+                sizey: MAP_BOUNDS.y_max - MAP_BOUNDS.y_min,
+                sizing: "stretch",
+                opacity: 0.5,
+                layer: "below"
+            }
+        ],
+        xaxis: { 
+            range: [MAP_BOUNDS.x_min, MAP_BOUNDS.x_max], 
+            showgrid: false, zeroline: false, showticklabels: false 
+        },
+        yaxis: { 
+            range: [MAP_BOUNDS.y_min, MAP_BOUNDS.y_max], 
+            showgrid: false, zeroline: false, showticklabels: false,
+            scaleanchor: "x", scaleratio: 1 
+        },
+        margin: { t: 40, b: 20, l: 20, r: 20 },
+        showlegend: false,
+        dragmode: 'pan',
+        hovermode: 'closest',
+    };
+
+    Plotly.newPlot(divId, [tracePath, traceStart, traceEnd], layout, { scrollZoom: true, responsive: true });
+}
+
+// --- Main Execution ---
+async function runOptimization() {
+    const status = document.getElementById("status");
+    const url = document.getElementById("urlInput").value;
+    
+    status.innerText = "Fetching data...";
+    const data = await fetchAndParseData(url);
+    if (!data) return;
+
+    const origDist = calculatePathDistance(data);
+    plotData('plotOriginal', data, "Original ID Order", origDist, 'crimson');
+
+    status.innerText = "Optimizing (Greedy + Simulated Annealing)...";
+    
+    // Timeout to allow UI render
+    setTimeout(async () => {
+        const t0 = performance.now();
+        const optimizedData = await solveTSP(data);
+        const t1 = performance.now();
+        
+        const optDist = calculatePathDistance(optimizedData);
+        plotData('plotOptimized', optimizedData, "Optimized Path", optDist, 'dodgerblue');
+        
+        const improvement = ((1 - optDist/origDist) * 100).toFixed(2);
+        status.innerText = `Done in ${((t1-t0)/1000).toFixed(2)}s! Improvement: ${improvement}%`;
+    }, 50);
+}
+</script>
+</body>
+</html>
