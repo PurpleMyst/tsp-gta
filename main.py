@@ -12,6 +12,7 @@
 # ]
 # ///
 import json
+import os
 import re
 from pathlib import Path
 
@@ -26,11 +27,46 @@ from rich.console import Console
 from scipy.spatial.distance import pdist, squareform
 
 
-def load_data(data_path: Path) -> pd.DataFrame:
+def fetch_github_dir(console, owner, repo, repo_path, local_dest):
+    """
+    Downloads a specific directory from a GitHub repo using the Content API.
+    """
+    if os.path.exists(local_dest):
+        console.log(
+            f"[yellow]Directory '{local_dest}' already exists. Skipping download.[/yellow]"
+        )
+        return
+
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{repo_path}"
+    response = requests.get(api_url)
+    response.raise_for_status()
+
+    os.makedirs(local_dest, exist_ok=True)
+
+    for item in response.json():
+        if item["type"] == "file":
+            file_url = item["download_url"]
+            file_path = os.path.join(local_dest, item["name"])
+
+            console.log(f"[green]Downloading:[/green] {item['name']}")
+            file_data = requests.get(file_url).content
+            with open(file_path, "wb") as f:
+                f.write(file_data)
+
+        elif item["type"] == "dir":
+            # Recursive call for subdirectories
+            new_dest = os.path.join(local_dest, item["name"])
+            fetch_github_dir(console, owner, repo, item["path"], new_dest)
+
+
+def load_data(console: Console, data_path: Path) -> pd.DataFrame:
     points = []
+
     raw_data = data_path.read_text("utf-8")
+    raw_data = re.sub(r"//.*?$", "", raw_data, flags=re.MULTILINE)  # Remove comments
 
     var_positions = [m.start() for m in re.finditer(r"var \w+ =", raw_data)]
+    skipped = 0
     for i in range(len(var_positions)):
         start = var_positions[i]
         end = var_positions[i + 1] if i + 1 < len(var_positions) else len(raw_data)
@@ -40,22 +76,19 @@ def load_data(data_path: Path) -> pd.DataFrame:
         data = json.loads(match.group(1))
         for feature in data["features"]:
             if feature["geometry"]["type"] != "Point":
-                raise TypeError("Expected Point geometry type")
+                skipped += 1
+                continue
             c = feature["geometry"]["coordinates"]
-            id_str = feature["properties"]["id"]
-            try:
-                id_ = int(id_str)
-            except ValueError:
-                id_ = id_str
-
             points.append(
                 {
-                    "id": id_,
                     "x": c[0],
                     "y": c[1],
                     "z": c[2] if len(c) >= 3 else 0.0,
                 }
             )
+
+    if skipped > 0:
+        console.log(f"[yellow]Skipped {skipped} non-Point features.[/yellow]")
 
     return pd.DataFrame(points)
 
@@ -124,24 +157,23 @@ def main() -> None:
 
     Path("paths").mkdir(exist_ok=True)
     if not Path("map.png").exists():
-        console.print("[red]Error: map.png not found![/red]")
+        console.log("[red]Error: map.png not found![/red]")
         return
-    if not Path("marker").exists():
-        console.print("[red]Error: marker directory not found![/red]")
-        return
+    fetch_github_dir(
+        console, "interactive-game-maps", "grand_theft_auto_san_andreas", "marker", "marker"
+    )
 
     for data_path in Path("marker").glob("*.js"):
-        console.print(f"\n[bold underline]Processing:[/bold underline] {data_path.name}")
+        console.log(f"\n[bold underline]Processing:[/bold underline] {data_path.name}")
 
         # Load
         with console.status("Loading data..."):
             try:
-                df_raw = load_data(data_path)
+                df_raw = load_data(console, data_path)
             except Exception as e:
-                console.print(f"[red]Error loading data: {e}[/red]")
+                console.log(f"[red]Error loading data: {e}[/red]")
                 continue
-            df_original = df_raw.sort_values("id").reset_index(drop=True)
-            dist_original = calculate_linear_distance(df_original)
+            df_original = df_raw.reset_index(drop=True)
 
         # Optimize (Open TSP)
         with console.status("Optimizing path..."):
@@ -149,11 +181,8 @@ def main() -> None:
             dist_optimized = calculate_linear_distance(df_optimized)
 
         # Metrics
-        improvement = (1 - dist_optimized / dist_original) * 100
-        console.print("[bold underline]Results[/bold underline]")
-        console.print(f"• Original Distance:  [cyan]{dist_original:.2f}[/cyan]")
-        console.print(f"• Open TSP Distance:  [cyan]{dist_optimized:.2f}[/cyan]")
-        console.print(f"• Improvement:        [cyan]{improvement:.2f}%[/cyan]")
+        console.log("[bold underline]Results[/bold underline]")
+        console.log(f"• Total Distance:  [cyan]{dist_optimized:.2f}[/cyan]")
 
         # Visualization
         sns.set_theme(style="darkgrid")
@@ -231,7 +260,7 @@ def main() -> None:
 
         plt.legend()
         plt.tight_layout()
-        plt.savefig(f"paths/{data_path.stem}_optimized_path.svg")
+        plt.savefig(f"paths/{data_path.stem}_optimized_path.svg", dpi=300)
 
 
 if __name__ == "__main__":
