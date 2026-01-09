@@ -1,6 +1,7 @@
 # /// script
 # requires-python = ">=3.13"
 # dependencies = [
+#     "click>=8.1.7",
 #     "matplotlib>=3.10.8",
 #     "numpy>=2.4.0",
 #     "ortools>=9.14.6206",
@@ -16,6 +17,7 @@ import os
 import re
 from pathlib import Path
 
+import click
 import matplotlib.patheffects as mpe
 import matplotlib.pyplot as plt
 import numpy as np
@@ -32,9 +34,7 @@ def fetch_github_dir(console, owner, repo, repo_path, local_dest):
     Downloads a specific directory from a GitHub repo using the Content API.
     """
     if os.path.exists(local_dest):
-        console.log(
-            f"[yellow]Directory '{local_dest}' already exists. Skipping download.[/yellow]"
-        )
+        console.log(f"[yellow]Directory '{local_dest}' already exists. Skipping download.[/yellow]")
         return
 
     api_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{repo_path}"
@@ -93,14 +93,27 @@ def load_data(console: Console, data_path: Path) -> pd.DataFrame:
     return pd.DataFrame(points)
 
 
-def optimize_open_path(df: pd.DataFrame) -> pd.DataFrame:
+def optimize_open_path(df: pd.DataFrame, fixed_start: bool = False) -> pd.DataFrame:
+    """
+    Optimizes the path. If fixed_start is True, the path is constrained
+    to start at the first node in the DataFrame.
+    """
     coords = df[["x", "y", "z"]].values
     n_real = len(coords)
 
     # 1. Distance Matrix + Dummy Node (Index 'n_real')
-    # All distances to/from the dummy node are 0.
+    # All distances to/from the dummy node are initially 0.
     dist_matrix = squareform(pdist(coords, metric="euclidean"))
     augmented_matrix = np.pad(dist_matrix, ((0, 1), (0, 1)), mode="constant", constant_values=0)
+
+    # If we have a fixed start, we modify the Dummy node's outgoing costs.
+    # The dummy node acts as the "depot". A loop is formed: Dummy -> Start -> ... -> End -> Dummy.
+    # To force the path to start at index 0, we set the cost from Dummy to any node
+    # other than 0 to a very high value (Infinity).
+    if fixed_start:
+        high_cost = 10**9  # Effectively infinity relative to map coordinates
+        augmented_matrix[n_real, :] = high_cost  # Block all exits from dummy
+        augmented_matrix[n_real, 0] = 0  # Allow exit only to Node 0
 
     # 2. OR-Tools Setup
     # manager(num_nodes, num_vehicles, depot_index)
@@ -152,7 +165,15 @@ def calculate_linear_distance(df):
     return np.sum(np.linalg.norm(diffs, axis=1))
 
 
-def main() -> None:
+@click.command()
+@click.argument("marker_glob", default="*.js")
+@click.option(
+    "--start",
+    nargs=2,
+    type=float,
+    help="Optional starting coordinates (x y). If provided, the path will start here.",
+)
+def main(marker_glob: str, start: tuple[float, float] | None) -> None:
     console = Console()
 
     Path("paths").mkdir(exist_ok=True)
@@ -163,7 +184,13 @@ def main() -> None:
         console, "interactive-game-maps", "grand_theft_auto_san_andreas", "marker", "marker"
     )
 
-    for data_path in Path("marker").glob("*.js"):
+    # Use the glob provided by Click argument
+    files = list(Path("marker").glob(marker_glob))
+    if not files:
+        console.log(f"[yellow]No files matched the glob '{marker_glob}' in marker/[/yellow]")
+        return
+
+    for data_path in files:
         console.log(f"\n[bold underline]Processing:[/bold underline] {data_path.name}")
 
         # Load
@@ -173,11 +200,24 @@ def main() -> None:
             except Exception as e:
                 console.log(f"[red]Error loading data: {e}[/red]")
                 continue
+
             df_original = df_raw.reset_index(drop=True)
+
+            # Insert Start Position if provided
+            has_fixed_start = False
+            if start:
+                start_point = {"x": start[0], "y": start[1], "z": 0.0}
+                # Prepend the start point to the DataFrame
+                df_original = pd.concat(
+                    [pd.DataFrame([start_point]), df_original], ignore_index=True
+                )
+                has_fixed_start = True
+                console.log(f"[blue]Constraining start to:[/blue] {start_point}")
 
         # Optimize (Open TSP)
         with console.status("Optimizing path..."):
-            df_optimized = optimize_open_path(df_original)
+            # Pass the fixed_start flag to the optimizer
+            df_optimized = optimize_open_path(df_original, fixed_start=has_fixed_start)
             dist_optimized = calculate_linear_distance(df_optimized)
 
         # Metrics
@@ -207,12 +247,10 @@ def main() -> None:
 
         # Plot Nodes
         for i, row in df_optimized.iterrows():
-            # Offset the text slightly so it's not directly on top of the dot
-            # Or keep it centered if the dots are large enough
             ax.text(
                 row["x"],
                 row["y"],
-                str(i + 1),  # type: ignore
+                str(i) if has_fixed_start else str(i + 1),  # type: ignore
                 fontsize=4,
                 fontweight="bold",
                 color="black",
@@ -223,6 +261,7 @@ def main() -> None:
             )
 
         # Start (Green Star) & End (Red X)
+        # Note: If start is constrained, iloc[0] is the custom start point.
         ax.scatter(
             df_optimized.iloc[0]["x"],
             df_optimized.iloc[0]["y"],
